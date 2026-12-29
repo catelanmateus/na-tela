@@ -59,6 +59,7 @@ Além disso, sem configuração:
   - Áudio: Opus estéreo forçado no SDP, então o som do jogo chega em estéreo.
   - Áudio de janela ou tela inteira: o Chrome manda o som do sistema todo (inclui o Discord, se estiver aberto no mesmo PC); só uma guia do navegador tem áudio separado. O app avisa quando é o caso. Para mandar só o jogo, separe o Discord com um cabo de áudio virtual (ex.: VB-Cable).
   - Voz: entra no mudo. O microfone passa por: corta-graves (80 Hz) → supressão de ruído por IA com [RNNoise](https://github.com/xiph/rnnoise) (`@sapphi-red/web-noise-suppressor`, roda no navegador em AudioWorklet + WebAssembly, servido em `/vendor/noise/`) → portão de ruído próprio ([public/gate-worklet.js](public/gate-worklet.js)) → compressor suave. A supressão liga e desliga dentro da sala sem reconectar. O portão corta teclado, mouse e voz de longe: olha 10 ms adiante (não come o começo das palavras), segura 350 ms e, fechado, abaixa 40 dB em vez de silenciar. A sensibilidade é automática (acompanha o ruído de fundo e o volume da voz) ou manual, arrastando a marca num medidor. Também: cancelamento de eco do navegador, indicador de quem está falando, volume por pessoa, atalho **M** para mutar.
+- **Quedas:** se a rede oscilar, o servidor reiniciar ou o LiveKit cair, ninguém sai da sala. O navegador volta sozinho, com a transmissão, a senha e o estado do microfone (quem estava no mudo volta no mudo).
 - A senha é definida por quem cria a sala. A sala some quando fica vazia.
 
 ## Limitações

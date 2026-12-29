@@ -95,7 +95,8 @@ for (const file of ['rnnoise.wasm', 'rnnoise_simd.wasm', 'gtcrn.wasm']) {
   app.get(`/vendor/noise/${file}`, (req, res) => res.type('application/wasm').sendFile(path.join(NOISE_DIST, file), { maxAge: '7d' }));
 }
 
-// key (nome em minúsculas) -> { name, salt, passHash, sfu, peers: Map<socketId, {name, sharing, muted, screenStreamId, micStreamId}> }
+// key (nome em minúsculas) -> { name, salt, passHash, sfu, peers: Map<socketId, {name, sharing, muted, screenStreamId, micStreamId}>, sessions: Map<session, leave> }
+// sessions: quem volta de uma queda substitui a própria conexão antiga. A chave é secreta (nunca vai para os outros).
 // sfu: a sala usa o LiveKit (decidido ao criar, conforme o teto de MAX_SFU_ROOMS).
 const rooms = new Map();
 const sfuRoomCount = () => [...rooms.values()].filter((r) => r.sfu).length;
@@ -177,6 +178,7 @@ io.use((socket, next) => {
 
 io.on('connection', (socket) => {
   let currentKey = null;
+  let session = null;
   const { ip } = socket.data;
   connPerIp.set(ip, (connPerIp.get(ip) || 0) + 1);
 
@@ -191,7 +193,7 @@ io.on('connection', (socket) => {
   socket.on('join', async (payload, ack) => {
     if (typeof ack !== 'function') return;
     if (currentKey) return ack({ error: 'Você já está em uma sala.' });
-    if (!allowed(limits.join, ip)) return ack({ error: 'Muitas tentativas. Espere um minuto.' });
+    if (!allowed(limits.join, ip)) return ack({ error: 'Muitas tentativas. Espere um minuto.', retry: true });
     if (ACCESS_CODE && !sameSecret(payload?.accessCode, ACCESS_CODE)) return ack({ error: 'Código de acesso incorreto.', needCode: true });
 
     const roomName = String(payload?.room || '').trim().slice(0, 40);
@@ -208,13 +210,15 @@ io.on('connection', (socket) => {
         livekit = { url: LIVEKIT.url, token: await sfuToken(key, socket.id, displayName) };
       } catch (err) {
         console.error('livekit token', err);
-        return ack({ error: 'Falha ao preparar a transmissão. Tente de novo.' });
+        return ack({ error: 'Falha ao preparar a transmissão. Tente de novo.', retry: true });
       }
       if (!socket.connected) return;
       if (currentKey) return ack({ error: 'Você já está em uma sala.' });
     }
 
+    const newSession = /^[0-9a-f]{32}$/.test(payload?.session) ? payload.session : null;
     let room = rooms.get(key);
+    const leaveOld = newSession && room?.sessions.get(newSession);
     if (!room) {
       if (rooms.size >= MAX_ROOMS) return ack({ error: 'Muitas salas abertas agora. Tente mais tarde.' });
       // Quem cria a sala define a senha. Acima do teto de salas no LiveKit, a sala vai P2P.
@@ -225,19 +229,24 @@ io.on('connection', (socket) => {
         passHash: password ? hashPassword(password, salt) : null,
         sfu: Boolean(LIVEKIT) && sfuRoomCount() < MAX_SFU_ROOMS,
         peers: new Map(),
+        sessions: new Map(),
       };
       rooms.set(key, room);
     } else if (room.passHash && hashPassword(password, room.salt) !== room.passHash) {
       return ack({ error: 'Senha incorreta.' });
-    } else if (room.peers.size >= (room.sfu ? MAX_PEERS_SFU : MAX_PEERS_P2P)) {
+    } else if (!leaveOld && room.peers.size >= (room.sfu ? MAX_PEERS_SFU : MAX_PEERS_P2P)) {
       return ack({ error: `Sala cheia (máximo ${room.sfu ? MAX_PEERS_SFU : MAX_PEERS_P2P} pessoas).` });
     }
+    // Voltou de uma queda antes de o servidor perceber: tira a conexão antiga, sem fantasma na sala.
+    if (leaveOld) leaveOld(true);
     if (!room.sfu) livekit = null;
     else sfuRoomsIssued.set(sfuRoomName(key), Date.now());
 
     const peers = [...room.peers].map(([id, p]) => ({ id, ...p }));
     const me = { name: displayName, sharing: false, muted: false, screenStreamId: null, micStreamId: null, ...pickState(payload) };
     room.peers.set(socket.id, me);
+    session = newSession;
+    if (session) room.sessions.set(session, leave);
     currentKey = key;
     socket.join(key);
     // Emitido antes do ack: os outros já conhecem o novo par quando a oferta WebRTC dele chegar.
@@ -270,21 +279,24 @@ io.on('connection', (socket) => {
     io.to(currentKey).emit('chat', { id: socket.id, name: me.name, text: msg, ts: Date.now() });
   });
 
-  function leave() {
+  // replaced: a mesma pessoa está entrando de novo, então a sala não é apagada mesmo vazia.
+  function leave(replaced = false) {
     if (!currentKey) return;
     const room = rooms.get(currentKey);
     if (room) {
       room.peers.delete(socket.id);
+      if (session && room.sessions.get(session) === leave) room.sessions.delete(session);
       socket.to(currentKey).emit('peer-left', { id: socket.id });
       // Quem saiu da sala não continua recebendo vídeo pelo SFU.
       roomService?.removeParticipant(sfuRoomName(currentKey), socket.id).catch(() => {});
-      if (room.peers.size === 0) rooms.delete(currentKey);
+      if (room.peers.size === 0 && replaced !== true) rooms.delete(currentKey);
     }
     socket.leave(currentKey);
     currentKey = null;
+    session = null;
   }
 
-  socket.on('leave', leave);
+  socket.on('leave', () => leave());
   socket.on('disconnect', () => {
     leave();
     const left = (connPerIp.get(ip) || 1) - 1;

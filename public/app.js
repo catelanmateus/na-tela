@@ -46,6 +46,12 @@ const state = {
   sfu: null,          // { room, micPub, screenPubs } quando a mídia passa pelo LiveKit
   sfuCfg: null,       // { url, token } se a sala usa o LiveKit (conecta só com mais alguém na sala)
   sfuAloneTimer: null,
+  sfuRetryTimer: null,
+  sfuFails: 0,        // falhas seguidas do LiveKit (espaça as tentativas)
+  join: null,         // dados da entrada, para voltar sozinho à sala se a conexão cair
+  reconnecting: false,
+  rejoinTimer: null,
+  micMuted: false,    // o que a pessoa escolheu no botão
   micChain: null,     // microfone com o filtro de ruído no caminho (state.mic = o que é enviado)
 };
 
@@ -478,8 +484,14 @@ $('#joinForm').onsubmit = async (e) => {
   // Entra no mudo, sem nem abrir o microfone (o pessoal costuma usar o Discord).
   // O botão Microfone pede o acesso na primeira vez que for ligado.
   const accessCode = $('#codeInput').value;
-  socket.timeout(8000).emit('join', { room, name, password, accessCode, micStreamId: null, muted: true }, (err, res) => {
+  // Identifica esta entrada: ao voltar de uma queda, o servidor troca a conexão antiga pela nova.
+  const session = [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
+  // No plano gratuito o servidor dorme e leva até ~1 min para acordar.
+  const online = socket.connected;
+  if (!online) showJoinError('Conectando ao servidor… pode levar até 1 minuto.');
+  socket.timeout(online ? 8000 : 70_000).emit('join', { room, name, password, accessCode, session, micStreamId: null, muted: true }, (err, res) => {
     btn.disabled = false;
+    showJoinError('');
     if (err || !res?.ok) {
       showJoinError(err ? 'Servidor não respondeu. Tente de novo.' : res.error);
       if (res?.needCode) {
@@ -489,6 +501,8 @@ $('#joinForm').onsubmit = async (e) => {
       return;
     }
     if (accessCode) store.set('accessCode', accessCode);
+    // Sala sem senha volta sem senha: se o servidor reiniciou, ela é recriada como era.
+    state.join = { room, name, password: res.locked ? password : '', accessCode, session };
     enterRoom(res, name);
   });
 };
@@ -526,16 +540,25 @@ function enterRoom(res, myName) {
   sysMsg(`Você entrou em "${res.room}".`);
 }
 
-function leaveRoom(reason) {
-  if (!state.myId) return;
-  socket.emit('leave');
+// Desfaz as conexões de mídia. Não para o microfone nem a tela.
+function dropConnections() {
   const sfu = state.sfu;
-  state.sfu = null;
+  state.sfu = null; // antes do disconnect: não é queda de conexão
   state.sfuCfg = null;
   clearTimeout(state.sfuAloneTimer);
-  sfu?.room?.disconnect();
+  clearTimeout(state.sfuRetryTimer);
+  sfu?.room?.disconnect(false);
   for (const peer of state.peers.values()) closePeer(peer);
   state.peers.clear();
+}
+
+function leaveRoom(reason) {
+  if (!state.myId) return;
+  if (socket.connected) socket.emit('leave');
+  state.reconnecting = false;
+  state.join = null;
+  clearTimeout(state.rejoinTimer);
+  dropConnections();
   state.screen?.getTracks().forEach((t) => t.stop());
   closeMic(state.micChain);
   state.screen = null;
@@ -559,9 +582,58 @@ function leaveRoom(reason) {
 
 $('#leaveBtn').onclick = () => leaveRoom();
 
-socket.on('disconnect', () => {
-  if (state.myId) leaveRoom('Conexão com o servidor perdida.');
+// A conexão caiu (rede oscilou, servidor reiniciou): continua na sala, com o microfone e a
+// tela abertos, e entra de novo sozinho quando o servidor voltar.
+socket.on('disconnect', (reason) => {
+  if (!state.myId) return;
+  // O servidor derrubou de propósito (excesso de mensagens): não insiste.
+  if (reason === 'io server disconnect') return leaveRoom('O servidor encerrou sua conexão.');
+  clearTimeout(state.rejoinTimer);
+  if (!state.reconnecting) {
+    state.reconnecting = true;
+    dropConnections();
+    renderPeople();
+    sysMsg('Conexão perdida. Reconectando…');
+  }
+  toast('Conexão perdida. Reconectando…');
 });
+
+socket.on('connect', () => { if (state.reconnecting) rejoin(); });
+
+function rejoin() {
+  if (!state.reconnecting || !socket.connected) return;
+  const join = state.join;
+  const retry = () => { clearTimeout(state.rejoinTimer); state.rejoinTimer = setTimeout(rejoin, 7000); };
+  const media = () => ({
+    muted: !micOn(),
+    micStreamId: state.mic?.id ?? null,
+    sharing: Boolean(state.screen),
+    screenStreamId: state.screen?.id ?? null,
+  });
+  socket.timeout(8000).emit('join', { ...join, ...media() }, (err, res) => {
+    if (!state.reconnecting || state.join !== join) { // saiu da sala enquanto reconectava
+      if (res?.ok && !state.myId) socket.emit('leave');
+      return;
+    }
+    if (err) { // caiu de novo (o próximo 'connect' tenta) ou a resposta se perdeu
+      if (socket.connected) { socket.emit('leave'); retry(); }
+      return;
+    }
+    if (!res.ok) {
+      if (res.retry) return retry();
+      return leaveRoom(res.error);
+    }
+    state.reconnecting = false;
+    // O id muda a cada conexão: refaz o próprio quadro com o novo.
+    unwatchLevel(state.myId);
+    state.speaking.delete(state.myId);
+    removeTile(state.myId);
+    enterRoom(res, join.name);
+    if (state.screen) setTileVideo(state.myId, state.screen, true);
+    socket.emit('state', media()); // o que mudou enquanto o servidor respondia
+    toast('Reconectado.');
+  });
+}
 
 $('#copyLinkBtn').onclick = async () => {
   const url = `${location.origin}/?sala=${encodeURIComponent(state.roomName)}`;
@@ -946,6 +1018,8 @@ socket.on('peer-left', ({ id }) => {
 
 socket.on('notice', (text) => toast(text));
 socket.on('connect_error', (err) => {
+  // Recusado pelo servidor (cheio, muitas conexões): o socket.io não tenta de novo sozinho.
+  if (!socket.active) setTimeout(() => { if (!socket.connected) socket.connect(); }, 10_000);
   if (!$('#lobby').hidden) showJoinError(err.message || 'Sem conexão com o servidor.');
 });
 socket.on('connect', () => { if ($('#joinError').textContent.startsWith('Muitas') || $('#joinError').textContent.startsWith('Servidor cheio')) showJoinError(''); });
@@ -1013,23 +1087,38 @@ function startSfu({ url, token }) {
       .on(LK.RoomEvent.Reconnected, () => toast('Reconectado.'))
       .on(LK.RoomEvent.Disconnected, () => {
         // Falha no connect inicial é tratada no catch abaixo.
-        if (state.sfu === sfu && sfu.connected) leaveRoom('Conexão com o servidor de vídeo perdida.');
+        if (state.sfu === sfu && sfu.connected) sfuLost(sfu);
       });
     sfu.LK = LK;
     sfu.room = room; // antes do connect, para o leaveRoom conseguir cancelar
     await room.connect(url, token);
     if (state.sfu !== sfu) return;
     sfu.connected = true;
+    state.sfuFails = 0;
     for (const peer of state.peers.values()) sfuSyncPeer(peer);
   })();
   sfu.ready.catch((err) => {
     if (state.sfu !== sfu) return;
     console.error('livekit', err);
-    leaveRoom('Não foi possível conectar ao servidor de vídeo.');
+    sfuLost(sfu);
   });
   if (state.mic) sfuPublishMic();
   // Começou a transmitir sozinho e agora chegou alguém: publica a tela também.
   if (state.screen) sfuPublishScreen().catch((err) => console.error('publicar tela', err));
+}
+
+// O servidor de vídeo caiu ou não respondeu: a sala e o chat continuam, e a mídia tenta
+// voltar sozinha (3 s, 6 s, 12 s… até 1 min). Microfone e tela seguem abertos.
+function sfuLost(sfu) {
+  state.sfu = null;
+  sfu.room?.disconnect(false);
+  for (const peer of state.peers.values()) sfuSyncPeer(peer); // tira o último quadro congelado
+  toast('Servidor de vídeo fora do ar. Tentando de novo…');
+  const wait = Math.min(3000 * 2 ** state.sfuFails++, 60_000);
+  clearTimeout(state.sfuRetryTimer);
+  state.sfuRetryTimer = setTimeout(() => {
+    if (state.sfuCfg && !state.sfu && state.peers.size) startSfu(state.sfuCfg);
+  }, wait);
 }
 
 // Monta os MediaStreams de um par a partir das faixas que o SFU entregou.
@@ -1058,10 +1147,13 @@ function sfuSyncPeer(peer) {
 async function sfuPublishMic() {
   const sfu = state.sfu;
   const track = state.mic?.getAudioTracks()[0];
-  if (!sfu || !track) return;
+  // No mudo não publica: ao publicar, o livekit-client religa a faixa e o microfone abriria
+  // sozinho depois de uma reconexão. Quem desmuta publica na hora (ver toggleMic).
+  if (!sfu || !track || !track.enabled) return;
   try {
     await sfu.ready;
-    if (state.sfu !== sfu || state.mic?.getAudioTracks()[0] !== track || sfu.micPub) return;
+    if (state.sfu !== sfu || state.mic?.getAudioTracks()[0] !== track || !track.enabled || sfu.micPub || sfu.micPublishing) return;
+    sfu.micPublishing = true;
     sfu.micPub = await sfu.room.localParticipant.publishTrack(track, {
       source: sfu.LK.Track.Source.Microphone,
       // O livekit-client liga o DTX por padrão: o Opus para de enviar quando acha que é
@@ -1071,10 +1163,13 @@ async function sfuPublishMic() {
       red: true,
       audioPreset: { maxBitrate: 64_000 },
     });
+    if (state.micMuted) await sfu.micPub.track.mute(); // mutou enquanto publicava
   } catch (err) {
     if (state.sfu !== sfu) return; // saiu da sala ou a conexão falhou (já avisado)
     console.error('publicar microfone', err);
     toast('Falha ao enviar o microfone.');
+  } finally {
+    sfu.micPublishing = false;
   }
 }
 
@@ -1146,6 +1241,7 @@ async function toggleMic() {
     }
     if (!state.myId) { closeMic(state.micChain); state.micChain = null; return; } // saiu enquanto abria
     state.mic = state.micChain.stream;
+    state.micMuted = false;
     // Avisa o id do stream antes de mandar as faixas, para os outros reconhecerem.
     socket.emit('state', { micStreamId: state.mic.id, muted: false });
     if (state.sfu) sfuPublishMic();
@@ -1154,9 +1250,13 @@ async function toggleMic() {
   } else {
     const track = state.mic.getAudioTracks()[0];
     const lkTrack = state.sfu?.micPub?.track;
+    state.micMuted = track.enabled;
     // Pelo SFU, o mute avisa o servidor (para de encaminhar); na malha só zera o áudio.
     if (lkTrack) await (track.enabled ? lkTrack.mute() : lkTrack.unmute());
-    else track.enabled = !track.enabled;
+    else {
+      track.enabled = !track.enabled;
+      if (state.sfu && track.enabled) sfuPublishMic();
+    }
     socket.emit('state', { muted: !track.enabled });
   }
   updateMicBtn();
@@ -1422,6 +1522,7 @@ $('#chatForm').onsubmit = (e) => {
   e.preventDefault();
   const text = $('#chatInput').value.trim();
   if (!text) return;
+  if (!socket.connected || state.reconnecting) return toast('Reconectando… tente de novo em instantes.');
   socket.emit('chat', text);
   $('#chatInput').value = '';
 };
